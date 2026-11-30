@@ -29,6 +29,26 @@ impl WrapMap {
         }
     }
 
+    pub(super) fn font_size(&self) -> Pixels {
+        self.wrapper.font_size()
+    }
+
+    pub(super) fn scales(&self) -> &std::collections::BTreeMap<usize, f32> {
+        self.wrapper.scales()
+    }
+
+    pub(super) fn line_scale(&self, line: usize) -> f32 {
+        self.wrapper.line_scale(line)
+    }
+
+    pub(super) fn set_line_scales(
+        &mut self,
+        scales: std::collections::BTreeMap<usize, f32>,
+        cx: &mut App,
+    ) -> bool {
+        self.wrapper.set_line_scales(scales, cx)
+    }
+
     /// Get total number of wrap rows (visual rows after soft-wrapping)
     #[inline]
     pub(super) fn wrap_row_count(&self) -> usize {

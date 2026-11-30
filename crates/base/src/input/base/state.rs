@@ -1145,6 +1145,35 @@ impl<M: InputModeKind> InputBaseState<M> {
         self.mode.ensure_highlighter_factory(factory);
     }
 
+    /// Lays out the lines the highlighter scales ([`InputHighlighter::line_scales`]) at their
+    /// scales, wrapping again only lines whose scale changed. The editor calls it before each
+    /// layout, so the rows follow the highlighter's latest answer.
+    pub(super) fn sync_line_scales(&mut self, cx: &mut App) {
+        let ranges = match self.mode.highlighter() {
+            Some(highlighter) => highlighter
+                .borrow()
+                .as_ref()
+                .map(|highlighter| highlighter.line_scales())
+                .unwrap_or_default(),
+            None => Vec::new(),
+        };
+        let len = self.text.len();
+        let mut scales = std::collections::BTreeMap::<usize, f32>::new();
+        for (range, scale) in ranges {
+            if !scale.is_finite() || scale <= 0. || scale == 1. {
+                continue;
+            }
+            let start = range.start.min(len);
+            let last = range.end.min(len).saturating_sub(1).max(start);
+            let rows = self.text.offset_to_point(start).row..=self.text.offset_to_point(last).row;
+            for row in rows {
+                let entry = scales.entry(row).or_insert(scale);
+                *entry = entry.max(scale);
+            }
+        }
+        self.display_map.set_line_scales(scales, cx);
+    }
+
     pub fn set_editor_style(&mut self, style: InputEditorStyle) {
         self.editor_style = style.clone();
         self.projected_editor_style = style;
@@ -1272,7 +1301,7 @@ impl<M: InputModeKind> InputBaseState<M> {
                 let pos = line
                     .position_for_index(local_offset, last_layout, false)
                     .unwrap_or_else(|| point(px(0.), px(0.)));
-                let sub_line_index = (pos.y / line_height) as usize;
+                let sub_line_index = (pos.y / line.row_height(line_height)) as usize;
                 let adjusted_pos = point(pos.x + last_layout.line_number_width, pos.y + y_offset);
                 return (vi, sub_line_index, Some(adjusted_pos));
             }
@@ -3151,7 +3180,10 @@ impl<M: InputModeKind> InputBaseState<M> {
         let display_row = self
             .display_map
             .offset_to_display_row(offset, self.line_end_affinity_at(offset));
-        let row_offset_y = line_height * display_row;
+        let row_offset_y = self.display_map.display_row_top(display_row, line_height);
+        let row_height = self
+            .display_map
+            .display_row_height(display_row, line_height);
 
         // For Right alignment use 0 margin: the cursor indicator is clamped inside bounds
         // in layout_cursors, so shifting the text here would cause a first-click visual jump.
@@ -3197,7 +3229,7 @@ impl<M: InputModeKind> InputBaseState<M> {
         scroll_offset.y = super::element::reveal_row(
             scroll_offset.y,
             row_offset_y,
-            line_height,
+            row_height,
             bounds.size.height,
             edge_height,
         );
@@ -3836,7 +3868,9 @@ impl<M: InputModeKind> InputBaseState<M> {
             .zip(last_line_pos)
             .zip(last_layout.visible_line_byte_offsets.last())
             .map(|((line_layout, pos), line_start)| {
-                let last_row_top = (line_layout.size(line_height).height - line_height).max(px(0.));
+                let last_row_top = (line_layout.size(line_height).height
+                    - line_layout.row_height(line_height))
+                .max(px(0.));
                 let pos = point(pos.x, last_row_top);
                 (
                     self.resolve_index(line_start + line_layout.len()),
@@ -9344,6 +9378,136 @@ mod tests {
             *updates.borrow(),
             vec![vec!["aaa bbb Y".to_string(), "X bbb Y".to_string()]]
         );
+    }
+
+    /// A line the highlighter scales, as a Markdown heading: it lays out at that size, each of
+    /// its rows taller by the difference in font size, so the lines below it move down, a point
+    /// below it finds the row under it, and the caret on it spans its taller row. A highlight
+    /// background in a shape draws as a box fitted to the text, and the caret takes its width.
+    #[gpui::test]
+    fn test_a_scaled_line_lays_out_taller_and_the_lines_below_follow(cx: &mut TestAppContext) {
+        use crate::input::{
+            FoldRange, HighlightBackground, HighlightStyleResolver, InputEdit, InputEditorStyle,
+            InputHighlighter,
+        };
+        use gpui::HighlightStyle;
+
+        const TEXT: &str = "code body\n# Title\nafter";
+
+        struct Scaled;
+
+        impl InputHighlighter for Scaled {
+            fn language(&self) -> SharedString {
+                "scaled".into()
+            }
+            fn update(
+                &mut self,
+                _: Option<InputEdit>,
+                _: &Rope,
+                _: bool,
+                _: &mut Window,
+                _: &mut Context<EditorState>,
+            ) {
+            }
+            fn styles(
+                &self,
+                range: &Range<usize>,
+                _: &dyn HighlightStyleResolver,
+            ) -> Vec<(Range<usize>, HighlightStyle)> {
+                // `code` on a chip, the rest plain.
+                let chip = HighlightStyle {
+                    background_color: Some(gpui::red()),
+                    ..Default::default()
+                };
+                let mut runs = Vec::new();
+                let mut at = range.start;
+                if at < 4 && range.end > 0 {
+                    let end = range.end.min(4);
+                    runs.push((at..end, chip));
+                    at = end;
+                }
+                if at < range.end {
+                    runs.push((at..range.end, HighlightStyle::default()));
+                }
+                runs
+            }
+            fn fold_ranges(&self, _: &Rope) -> Vec<FoldRange> {
+                Vec::new()
+            }
+            fn line_scales(&self) -> Vec<(Range<usize>, f32)> {
+                vec![(10..17, 1.5)]
+            }
+        }
+
+        let input_view = InputView::new(cx);
+        let mut cx = VisualTestContext::from_window(input_view.window_handle.into(), cx);
+        let input = input_view.input;
+        cx.update(|window, cx| {
+            input.update(cx, |state, cx| {
+                state.set_value(TEXT, window, cx);
+                state.set_editor_style(InputEditorStyle {
+                    caret_width: Some(px(2.)),
+                    highlight_background: Some(HighlightBackground {
+                        corner_radius: px(3.),
+                        vertical_inset: px(1.),
+                    }),
+                    ..Default::default()
+                });
+                state.set_highlighter_factory(
+                    Rc::new(|_: &str| Some(Box::new(Scaled) as Box<dyn InputHighlighter>)),
+                    cx,
+                );
+                state.focus(window, cx);
+                state.set_selected_range(12..12, cx);
+            });
+        });
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+
+        cx.update(|_, cx| {
+            let state = input.read(cx);
+            let layout = state.last_layout.as_ref().unwrap();
+            let line_height = layout.line_height;
+            let extra = state.display_map.line_row_extra(1);
+            assert!(extra > px(0.), "a 1.5 scale adds half the font size");
+            assert_eq!(state.display_map.line_scale(1), 1.5);
+            assert_eq!(layout.lines[1].row_height(line_height), line_height + extra);
+            assert_eq!(layout.lines[0].row_height(line_height), line_height);
+
+            // `after` starts below the taller heading.
+            let (_, _, after) = state.line_and_position_for_offset(TEXT.find("after").unwrap());
+            let after = after.unwrap();
+            assert_eq!(after.y, layout.visible_top + line_height * 2. + extra);
+            let map = &state.display_map;
+            assert_eq!(
+                map.display_row_top(2, line_height),
+                line_height * 2. + extra
+            );
+            assert_eq!(
+                map.display_rows_height(line_height),
+                line_height * 3. + extra
+            );
+            assert_eq!(
+                map.display_row_at(line_height * 2. + extra - px(1.), line_height),
+                1
+            );
+            assert_eq!(
+                map.display_row_at(line_height * 2. + extra + px(1.), line_height),
+                2
+            );
+            assert_eq!(map.display_row_at(px(1.), line_height), 0);
+
+            // The chip is a box around `code`, not across the row.
+            let pills = layout.lines[0].pills();
+            assert_eq!(pills.len(), 1);
+            assert_eq!(pills[0].0, 0);
+            assert!(pills[0].1.start == px(0.) && pills[0].1.end > px(0.));
+
+            // The caret on the heading is 2 points wide and spans its taller row.
+            let caret = layout.cursor_bounds.unwrap();
+            assert_eq!(caret.size.width, px(2.));
+            assert!(caret.size.height > 0.85 * line_height);
+        });
     }
 
     /// One keypress records a single edit with the text right after it.

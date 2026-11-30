@@ -395,4 +395,90 @@ impl DisplayMap {
     pub fn buffer_line_count(&self) -> usize {
         self.wrap_map.buffer_line_count()
     }
+
+    // ==================== Row heights ====================
+    //
+    // A row is `line_height` tall, and each row of a line laid out at a scale
+    // ([`crate::input::InputHighlighter::line_scales`]) is taller by the difference in font size.
+    // Scaled lines are few (headings), so these walk them.
+
+    /// The scale buffer `line` is laid out at; 1 for most.
+    pub fn line_scale(&self, line: usize) -> f32 {
+        self.wrap_map.line_scale(line)
+    }
+
+    /// Lays out the given buffer lines at their scales from now on; returns whether any changed.
+    pub fn set_line_scales(
+        &mut self,
+        scales: std::collections::BTreeMap<usize, f32>,
+        cx: &mut App,
+    ) -> bool {
+        let changed = self.wrap_map.set_line_scales(scales, cx);
+        if changed {
+            self.rebuild_fold_projection();
+        }
+        changed
+    }
+
+    /// How much taller than `line_height` each row of buffer `line` is.
+    pub fn line_row_extra(&self, line: usize) -> Pixels {
+        self.row_extra(self.line_scale(line))
+    }
+
+    fn row_extra(&self, scale: f32) -> Pixels {
+        self.wrap_map.font_size() * (scale - 1.)
+    }
+
+    /// The top of display row `row`, as rows above it stack.
+    pub fn display_row_top(&self, row: usize, line_height: Pixels) -> Pixels {
+        let mut extra = Pixels::ZERO;
+        for (&line, &scale) in self.wrap_map.scales() {
+            let Some(rows) = self.buffer_line_to_display_row_range(line) else {
+                continue;
+            };
+            if rows.start >= row {
+                break;
+            }
+            extra += self.row_extra(scale) * (rows.end.min(row) - rows.start) as f32;
+        }
+        line_height * row + extra
+    }
+
+    /// The height of display row `row`.
+    pub fn display_row_height(&self, row: usize, line_height: Pixels) -> Pixels {
+        line_height + self.line_row_extra(self.display_row_to_buffer_line(row))
+    }
+
+    /// The height of every display row together.
+    pub fn display_rows_height(&self, line_height: Pixels) -> Pixels {
+        self.display_row_top(self.display_row_count(), line_height)
+    }
+
+    /// The display row at `y` from the top of the first, past the last one for a `y` below them.
+    pub fn display_row_at(&self, y: Pixels, line_height: Pixels) -> usize {
+        let rows_in = |height: Pixels, row_height: Pixels| -> usize {
+            if row_height <= Pixels::ZERO {
+                0
+            } else {
+                (f32::from(height) / f32::from(row_height)).floor().max(0.) as usize
+            }
+        };
+        let (mut row, mut top) = (0, Pixels::ZERO);
+        for (&line, &scale) in self.wrap_map.scales() {
+            let Some(rows) = self.buffer_line_to_display_row_range(line) else {
+                continue;
+            };
+            let start = top + line_height * (rows.start - row);
+            if y < start {
+                break;
+            }
+            let row_height = line_height + self.row_extra(scale);
+            let end = start + row_height * rows.len() as f32;
+            if y < end {
+                return rows.start + rows_in(y - start, row_height);
+            }
+            (row, top) = (rows.end, end);
+        }
+        row + rows_in(y - top, line_height)
+    }
 }
