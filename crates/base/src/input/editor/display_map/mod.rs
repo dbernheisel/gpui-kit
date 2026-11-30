@@ -18,6 +18,7 @@ mod text_wrapper;
 mod wrap_map;
 
 // Re-export public API
+pub(crate) use self::display_map::rows_extra_between;
 pub use self::display_map::{DisplayMap, WrappingIndent};
 pub(crate) use self::text_wrapper::{FontSpan, LineLayout};
 

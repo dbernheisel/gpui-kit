@@ -56,6 +56,15 @@ impl WidthRange {
         self.maximum = self.maximum.min(other.maximum);
     }
 
+    /// The range a line laid out at `scale` keeps, in the editor's widths: its breaks were
+    /// measured against the width divided by the scale.
+    pub(super) fn scaled(self, scale: f32) -> Self {
+        Self {
+            minimum: self.minimum * scale,
+            maximum: self.maximum * scale,
+        }
+    }
+
     /// NaN and threshold boundaries fail closed, allowing the original measurer to decide.
     pub(super) fn contains(self, width: Pixels) -> bool {
         width >= self.minimum && width < self.maximum

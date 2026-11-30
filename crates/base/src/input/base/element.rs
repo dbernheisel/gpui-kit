@@ -1313,7 +1313,9 @@ impl<M: InputModeKind, R: EditorLineNumberRenderer> TextElement<M, R> {
             line_height,
         );
         let scroll_height_f64 = fit_content_height_f64(
-            total_wrapped_lines as f64 * line_height_f64 + f64::from(f32::from(empty_bottom)),
+            total_wrapped_lines as f64 * line_height_f64
+                + state.display_map.display_rows_extra()
+                + f64::from(f32::from(empty_bottom)),
             f64::from(f32::from(bounds_size.height)),
             window.scale_factor(),
         );
@@ -1368,23 +1370,36 @@ impl<M: InputModeKind, R: EditorLineNumberRenderer> TextElement<M, R> {
                 viewport_visible_lines(bounds_size.height, line_height),
                 line_height,
             );
-            let cursor_y_f64 = line_height_f64 * (display_row_for(cursor) as f64);
+            let cursor_row = display_row_for(cursor);
+            let cursor_y_f64 = state
+                .display_map
+                .display_row_top(cursor_row, line_height_f64);
+            // A scaled line's rows are taller: reveal the whole row.
+            let cursor_row_height_f64 = f64::from(f32::from(
+                state
+                    .display_map
+                    .display_row_height(cursor_row, line_height),
+            ));
             scroll_y = reveal_row_f64(
                 scroll_y,
                 cursor_y_f64,
-                line_height_f64,
+                cursor_row_height_f64,
                 input_height_f64,
                 f64::from(f32::from(top_bottom_margin)),
             );
             resize_reveal_owned = reveal_on_resize;
 
             if selection.reversed {
-                let start_y_f64 = line_height_f64 * (display_row_for(selected_range.start) as f64);
+                let start_y_f64 = state
+                    .display_map
+                    .display_row_top(display_row_for(selected_range.start), line_height_f64);
                 if scroll_y + start_y_f64 < 0.0 {
                     scroll_y = -start_y_f64;
                 }
             } else {
-                let end_y_f64 = line_height_f64 * (display_row_for(selected_range.end) as f64);
+                let end_y_f64 = state
+                    .display_map
+                    .display_row_top(display_row_for(selected_range.end), line_height_f64);
                 if scroll_y + end_y_f64 <= 0.0 {
                     scroll_y = -end_y_f64;
                 }
@@ -1428,8 +1443,9 @@ impl<M: InputModeKind, R: EditorLineNumberRenderer> TextElement<M, R> {
                 let line_start = last_layout.visible_line_byte_offsets[vi];
                 let local = offset.saturating_sub(line_start);
                 if let Some(pos) = line.position_for_index(local, last_layout, affinity) {
-                    let sub_row = if f32::from(line_height) > 0.0 {
-                        (f32::from(pos.y) / f32::from(line_height)).round() as usize
+                    let row_height = line.row_height(line_height);
+                    let sub_row = if f32::from(row_height) > 0.0 {
+                        (f32::from(pos.y) / f32::from(row_height)).round() as usize
                     } else {
                         0
                     };
@@ -1448,8 +1464,6 @@ impl<M: InputModeKind, R: EditorLineNumberRenderer> TextElement<M, R> {
                     .display_row_y(state.display_map.offset_to_display_row(offset, affinity)),
             )
         };
-
-        let cursor_height = 0.85 * line_height;
 
         for selection in state.selections.iter() {
             let is_active = selection.id == active_id;
@@ -1483,6 +1497,9 @@ impl<M: InputModeKind, R: EditorLineNumberRenderer> TextElement<M, R> {
 
             let affinity = is_active && state.cursor_line_end_affinity;
             let cursor_pos = caret_for(cursor_row, cursor, affinity);
+            // The caret spans its row's text: a scaled line's rows are taller.
+            let row_height = line_height + state.display_map.line_row_extra(cursor_row);
+            let cursor_height = 0.85 * row_height;
 
             if is_active {
                 current_row = Some(cursor_row);
@@ -1526,14 +1543,17 @@ impl<M: InputModeKind, R: EditorLineNumberRenderer> TextElement<M, R> {
 
             // Apply the final horizontal offset to every caret after cursor-follow and
             // deferred scrolling have been resolved, regardless of selection order.
-            let cursor_x = bounds.left() + cursor_pos.x + last_layout.text_origin_x;
+            // A wider caret stays centered on the boundary a one-pixel caret starts at.
+            let caret_width = state.editor_style.caret_width.unwrap_or(CURSOR_WIDTH);
+            let cursor_x = bounds.left() + cursor_pos.x + last_layout.text_origin_x
+                - (caret_width - CURSOR_WIDTH).half();
             cursor_infos.push(CursorRenderInfo {
                 bounds: Bounds::new(
                     point(
                         cursor_x,
-                        bounds.top() + cursor_pos.y + ((line_height - cursor_height) / 2.),
+                        bounds.top() + cursor_pos.y + ((row_height - cursor_height) / 2.),
                     ),
-                    size(CURSOR_WIDTH, cursor_height),
+                    size(caret_width, cursor_height),
                 ),
                 is_active,
             });
@@ -1627,12 +1647,12 @@ impl<M: InputModeKind, R: EditorLineNumberRenderer> TextElement<M, R> {
                     corners.push(Corners {
                         top_left: point(left, y),
                         top_right: point(right, y),
-                        bottom_left: point(left, y + last_layout.line_height),
-                        bottom_right: point(right, y + last_layout.line_height),
+                        bottom_left: point(left, y + line.row_height(last_layout.line_height)),
+                        bottom_right: point(right, y + line.row_height(last_layout.line_height)),
                     });
                 }
                 offset = end;
-                y += last_layout.line_height;
+                y += line.row_height(last_layout.line_height);
             }
             y += spacer_below;
         }
@@ -1882,15 +1902,19 @@ impl<M: InputModeKind, R: EditorLineNumberRenderer> TextElement<M, R> {
             return (0..0, Vec::new(), 0, px(0.), 0..0);
         }
 
-        // Display rows are uniformly `line_height` tall, so the visible window maps
-        // directly to a display-row range in `f64` without losing precision past 2^24 px.
+        // Display rows are `line_height` tall but for scaled lines' rows, so the visible window
+        // maps to the rows at its top and bottom, in `f64` without losing precision past 2^24 px.
         let viewport_top = (-scroll_top_f64).max(0.0);
         let viewport_bottom = viewport_top + f64::from(f32::from(input_height));
         let line_height_f64 = f64::from(f32::from(line_height));
-        let first_display =
-            ((viewport_top / line_height_f64).floor() as usize).min(display_count - 1);
-        let last_display =
-            ((viewport_bottom / line_height_f64).ceil() as usize).min(display_count - 1);
+        let first_display = state
+            .display_map
+            .display_row_at(viewport_top, line_height_f64)
+            .min(display_count - 1);
+        let last_display = state
+            .display_map
+            .display_row_at_or_below(viewport_bottom, line_height_f64)
+            .min(display_count - 1);
 
         let start_line = state.display_map.display_row_to_buffer_line(first_display);
         let end_line = state.display_map.display_row_to_buffer_line(last_display);
@@ -1907,8 +1931,10 @@ impl<M: InputModeKind, R: EditorLineNumberRenderer> TextElement<M, R> {
             }
             None => first_display,
         };
-        let visible_top =
-            px(((anchor_display_row as f64) * line_height_f64 + scroll_top_f64) as f32);
+        let visible_top = px((state
+            .display_map
+            .display_row_top(anchor_display_row, line_height_f64)
+            + scroll_top_f64) as f32);
 
         let visible_range = start_line..(end_line + 1 + extra_rows).min(buffer_line_count);
 
@@ -2157,7 +2183,8 @@ impl<M: InputModeKind, R: EditorLineNumberRenderer> TextElement<M, R> {
             bounds.origin.y + last_layout.display_row_y(row) + ghost
         };
         let bar = |rows: Range<usize>, color: Hsla| {
-            let bottom = top(rows.end.saturating_sub(1).max(rows.start)) + line_height;
+            let last = rows.end.saturating_sub(1).max(rows.start);
+            let bottom = top(last) + state.display_map.display_row_height(last, line_height);
             fill(
                 Bounds::from_corners(
                     point(origin_x, top(rows.start)),
@@ -2271,7 +2298,8 @@ impl<M: InputModeKind, R: EditorLineNumberRenderer> TextElement<M, R> {
                     });
                 }
 
-                offset_y += line.wrapped_lines.len() * last_layout.line_height + spacer_below;
+                offset_y += line.wrapped_lines.len() * line.row_height(last_layout.line_height)
+                    + spacer_below;
             }
 
             infos
@@ -2402,7 +2430,7 @@ impl<M: InputModeKind, R: EditorLineNumberRenderer> TextElement<M, R> {
                     let end = line.row_x(rows - 1, last_layout.content_width) + last.width;
                     folded.push((buffer_line, offset_y, rows, end));
                 }
-                offset_y += rows * line_height;
+                offset_y += rows * line.row_height(line_height);
                 if let Some((row, height)) = ghost_rows
                     && row == buffer_line
                 {
@@ -3258,6 +3286,7 @@ impl<M: InputModeKind, R: EditorLineNumberRenderer> TextElement<M, R> {
         use crate::input::display_map::InputLine;
 
         let mut lines = Vec::with_capacity(last_layout.visible_buffer_lines.len());
+        let pill_shape = state.editor_style.highlight_background;
         // run_offset tracks position in the runs vec coordinate space (only visible line bytes).
         // This is separate from the visible_text offset because runs from highlight_lines
         // only cover visible (non-folded) lines.
@@ -3282,6 +3311,9 @@ impl<M: InputModeKind, R: EditorLineNumberRenderer> TextElement<M, R> {
                 .display_map
                 .buffer_line_to_display_row_range(buffer_line)
                 .map(|rows| rows.start);
+            let mut pills: SmallVec<[(usize, Range<usize>, Hsla); 0]> = SmallVec::new();
+            // A line the highlighter scales is shaped at that size, its rows that much taller.
+            let line_size = font_size * state.display_map.line_scale(buffer_line);
 
             for (row, range) in line_item.wrapped_lines.iter().enumerate() {
                 let near_viewport = row == 0
@@ -3303,16 +3335,37 @@ impl<M: InputModeKind, R: EditorLineNumberRenderer> TextElement<M, R> {
                 };
 
                 let sub_line: SharedString = line_text[range.clone()].to_string().into();
-                let line_runs =
+                let mut line_runs =
                     align_runs_to_char_boundaries(&sub_line, &line_runs).unwrap_or(line_runs);
+                // Shaped backgrounds fill the row; a shape draws them as boxes instead.
+                if pill_shape.is_some() {
+                    let mut start = 0;
+                    for run in &mut line_runs {
+                        if let Some(color) = run.background_color.take() {
+                            pills.push((wrapped_lines.len(), start..start + run.len, color));
+                        }
+                        start += run.len;
+                    }
+                }
                 let mut shaped_line = window
                     .text_system()
-                    .shape_line(sub_line, font_size, &line_runs, None);
+                    .shape_line(sub_line, line_size, &line_runs, None);
                 expand_tabs(&mut shaped_line, tab_stop);
 
                 line_has_background |= has_background(&line_runs);
                 wrapped_lines.push(InputLine::from(shaped_line));
             }
+            let pills = pills
+                .into_iter()
+                .map(|(row, bytes, color)| {
+                    let line = &wrapped_lines[row];
+                    (
+                        row,
+                        line.x_for_index(bytes.start)..line.x_for_index(bytes.end),
+                        color,
+                    )
+                })
+                .collect();
 
             // Use the first visual line's indentation width for continuation lines.
             let wrap_indent = if line_item.indent > 0 && wrapped_lines.len() > 1 {
@@ -3330,6 +3383,8 @@ impl<M: InputModeKind, R: EditorLineNumberRenderer> TextElement<M, R> {
                 .inline_lines(wrapped_lines)
                 .wrap_indent(wrap_indent)
                 .with_background(line_has_background)
+                .with_pills(pills, pill_shape.unwrap_or_default())
+                .with_row_extra(state.display_map.line_row_extra(buffer_line))
                 .with_whitespaces(whitespace_indicators.clone());
             lines.push(line_layout);
 
@@ -3859,6 +3914,10 @@ impl<M: InputModeKind, R: EditorLineNumberRenderer> Element for TextElement<M, R
                 state.display_map.set_wrapping_indent(wrapping_indent, cx);
             });
         }
+        if self.state.read(cx).is_code_editor() {
+            self.state
+                .update(cx, |state, cx| state.sync_line_scales(cx));
+        }
 
         let line_height = window.line_height();
         let token_elements = self.measure_tokens(
@@ -3957,6 +4016,7 @@ impl<M: InputModeKind, R: EditorLineNumberRenderer> Element for TextElement<M, R
             gutter_decorations_width: Self::gutter_decorations_width(state),
             ghost_lines: None,
             spacer_rows,
+            scaled_rows: state.display_map.scaled_display_rows().into(),
             gutter_side,
             gutter_order: state.gutter_order,
             text_origin_x,
@@ -4154,6 +4214,7 @@ impl<M: InputModeKind, R: EditorLineNumberRenderer> Element for TextElement<M, R
         // left a band of empty space the cursor could never reach.
         let scroll_height_f64 = fit_content_height_f64(
             total_wrapped_lines as f64 * f64::from(f32::from(line_height))
+                + state.display_map.display_rows_extra()
                 + f64::from(f32::from(empty_bottom_height.max(ghost_lines_height))),
             f64::from(f32::from(bounds.size.height)),
             window.scale_factor(),
@@ -4598,7 +4659,11 @@ impl<M: InputModeKind, R: EditorLineNumberRenderer> Element for TextElement<M, R
             {
                 let is_active = prepaint.active_row == Some(buffer_line);
                 let p = point(input_bounds.origin.x, origin.y + top);
-                let height = line_height * *rows as f32;
+                let row_height = prepaint
+                    .last_layout
+                    .line(buffer_line)
+                    .map_or(line_height, |line| line.row_height(line_height));
+                let height = row_height * *rows as f32;
                 // Paint the current line background
                 if is_active {
                     if let Some(bg_color) = active_line_color {
@@ -4821,8 +4886,12 @@ impl<M: InputModeKind, R: EditorLineNumberRenderer> Element for TextElement<M, R
             {
                 let y = origin.y + top;
                 let is_active = prepaint.active_row == Some(buffer_line);
+                let row_height = prepaint
+                    .last_layout
+                    .line(buffer_line)
+                    .map_or(line_height, |line| line.row_height(line_height));
 
-                let height = line_height * *rows as f32;
+                let height = row_height * *rows as f32;
                 // paint active line number background
                 if is_active {
                     if let Some(bg_color) = active_line_color {
@@ -4841,7 +4910,7 @@ impl<M: InputModeKind, R: EditorLineNumberRenderer> Element for TextElement<M, R
                     input_bounds.origin.x + x,
                     y + prepaint.line_number_baseline_offset,
                 );
-                _ = line_no.paint(p, line_height, TextAlign::Left, None, window, cx);
+                _ = line_no.paint(p, row_height, TextAlign::Left, None, window, cx);
             }
         }
 
@@ -10076,6 +10145,7 @@ mod tests {
                     gutter_decorations_width: px(0.),
                     ghost_lines: None,
                     spacer_rows: Vec::new(),
+                    scaled_rows: Rc::from([]),
                     gutter_side: crate::Side::Left,
                     gutter_order: crate::input::GutterColumn::DEFAULT_ORDER,
                     text_origin_x: px(60.),

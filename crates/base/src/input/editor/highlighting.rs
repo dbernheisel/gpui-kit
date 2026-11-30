@@ -1,6 +1,6 @@
 use std::{ops::Range, rc::Rc, sync::Arc};
 
-use gpui::{AnyElement, Context, HighlightStyle, Hsla, SharedString, Window};
+use gpui::{AnyElement, Context, HighlightStyle, Hsla, Pixels, SharedString, Window};
 use ropey::Rope;
 
 use super::{EditorState, FoldRange, InputEdit};
@@ -75,6 +75,15 @@ pub trait InputHighlighter {
         let _ = range;
         self.fold_ranges(text)
     }
+
+    /// Lines drawn at a multiple of the editor's font size, such as Markdown headings: each
+    /// range's lines with their scale. A scaled line wraps and lays out at that size, and each of
+    /// its rows is taller by the difference in font size. The editor asks while it lays out, so
+    /// the answer follows the highlighter's own; empty, the default, draws every line at the
+    /// editor's size.
+    fn line_scales(&self) -> Vec<(Range<usize>, f32)> {
+        Vec::new()
+    }
 }
 
 pub type InputHighlighterFactory = Rc<dyn Fn(&str) -> Option<Box<dyn InputHighlighter>>>;
@@ -124,6 +133,20 @@ pub struct InputEditorStyle {
     pub editor_active_line: Option<Hsla>,
     pub editor_gutter_background: Option<Hsla>,
     pub fold_icon_renderer: Option<FoldIconRenderer>,
+    /// The caret's width; `None` is a one-pixel bar. A wider caret is centered on the boundary
+    /// between the characters beside it.
+    pub caret_width: Option<Pixels>,
+    /// How a highlight's background color draws: `None` fills its rows' height, as text runs'
+    /// backgrounds do; a shape draws a rounded box fitted to the text, as an inline code chip.
+    pub highlight_background: Option<HighlightBackground>,
+}
+
+/// A highlight background drawn as a box around the text rather than across its rows' height.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct HighlightBackground {
+    pub corner_radius: Pixels,
+    /// How far the box reaches above and below the text's ascent and descent.
+    pub vertical_inset: Pixels,
 }
 
 impl InputEditorStyle {
@@ -185,6 +208,8 @@ impl Default for InputEditorStyle {
             editor_active_line: None,
             editor_gutter_background: None,
             fold_icon_renderer: None,
+            caret_width: None,
+            highlight_background: None,
         }
     }
 }

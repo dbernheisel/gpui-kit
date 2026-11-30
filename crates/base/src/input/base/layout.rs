@@ -116,6 +116,10 @@ pub(super) struct LastLayout {
     /// How many spacer rows stand above and below each laid-out row, in
     /// `visible_buffer_lines` order; empty when the editor has no spacers.
     pub(super) spacer_rows: Vec<(usize, usize)>,
+    /// The display rows of each line laid out at a scale, with how much taller than
+    /// `line_height` each is ([`crate::input::DisplayMap::scaled_display_rows`]); empty when
+    /// no line is scaled.
+    pub(super) scaled_rows: Rc<[(Range<usize>, Pixels)]>,
     pub(super) gutter_side: Side,
     pub(super) gutter_order: [GutterColumn; 4],
     /// The x of the text, relative to the input bounds.
@@ -205,6 +209,11 @@ impl LastLayout {
 
     pub(super) fn display_row_y(&self, display_row: usize) -> Pixels {
         let delta = display_row as f64 - self.anchor_display_row as f64;
-        self.visible_top + px((f64::from(f32::from(self.line_height)) * delta) as f32)
+        let extra = crate::input::display_map::rows_extra_between(
+            &self.scaled_rows,
+            self.anchor_display_row,
+            display_row,
+        );
+        self.visible_top + px((f64::from(f32::from(self.line_height)) * delta + extra) as f32)
     }
 }

@@ -6,7 +6,7 @@
 /// - Automatic projection updates on text/layout changes
 use std::ops::Range;
 
-use gpui::{App, Font, Pixels};
+use gpui::{App, Font, Pixels, px};
 use ropey::Rope;
 
 use super::fold_map::FoldMap;
@@ -608,4 +608,136 @@ impl DisplayMap {
     pub fn buffer_line_count(&self) -> usize {
         self.wrap_map.buffer_line_count()
     }
+
+    // ==================== Row heights ====================
+    //
+    // A row is `line_height` tall, and each text row of a line laid out at a scale
+    // ([`crate::input::InputHighlighter::line_scales`]) is taller by the difference in font size.
+    // Spacer rows stay `line_height` tall. Scaled lines are few (headings), so these walk them.
+    // Positions are `f64`, as the editor's, so they stay exact past 2^24 px.
+
+    /// The scale buffer `line` is laid out at; 1 for most.
+    pub fn line_scale(&self, line: usize) -> f32 {
+        self.wrap_map.line_scale(line)
+    }
+
+    /// Lays out the given buffer lines at their scales from now on; returns whether any changed.
+    pub fn set_line_scales(
+        &mut self,
+        scales: std::collections::BTreeMap<usize, f32>,
+        cx: &mut App,
+    ) -> bool {
+        let changed = self.wrap_map.set_line_scales(scales, cx);
+        if changed {
+            self.rebuild_fold_projection();
+        }
+        changed
+    }
+
+    /// How much taller than `line_height` each text row of buffer `line` is.
+    pub fn line_row_extra(&self, line: usize) -> Pixels {
+        self.row_extra(self.line_scale(line))
+    }
+
+    fn row_extra(&self, scale: f32) -> Pixels {
+        self.wrap_map.font_size() * (scale - 1.)
+    }
+
+    /// The display rows of each scaled line's text that a fold doesn't hide, in order, with how
+    /// much taller than `line_height` each of them is.
+    pub fn scaled_display_rows(&self) -> Vec<(Range<usize>, Pixels)> {
+        self.wrap_map
+            .scales()
+            .iter()
+            .filter_map(|(&line, &scale)| {
+                let rows = self.buffer_line_to_display_row_range(line)?;
+                Some((rows, self.row_extra(scale)))
+            })
+            .collect()
+    }
+
+    /// How much taller than `line_height` the display rows above `row` are together.
+    pub fn display_rows_extra_above(&self, row: usize) -> f64 {
+        rows_extra_between(&self.scaled_display_rows(), 0, row)
+    }
+
+    /// The top of display row `row`, as the rows above it stack.
+    pub fn display_row_top(&self, row: usize, line_height: f64) -> f64 {
+        line_height * row as f64 + self.display_rows_extra_above(row)
+    }
+
+    /// The height of display row `row`: a spacer row is `line_height` tall.
+    pub fn display_row_height(&self, row: usize, line_height: Pixels) -> Pixels {
+        if self.is_spacer_row(row) {
+            return line_height;
+        }
+        line_height + self.line_row_extra(self.display_row_to_buffer_line(row))
+    }
+
+    /// How much taller than `line_height` every display row is together.
+    pub fn display_rows_extra(&self) -> f64 {
+        self.display_rows_extra_above(self.display_row_count())
+    }
+
+    /// The height of every display row together.
+    pub fn display_rows_height(&self, line_height: Pixels) -> Pixels {
+        line_height * self.display_row_count() + px(self.display_rows_extra() as f32)
+    }
+
+    /// The display row at `y` from the top of the first, past the last one for a `y` below
+    /// them.
+    pub fn display_row_at(&self, y: f64, line_height: f64) -> usize {
+        let rows_in = |height: f64, row_height: f64| -> usize {
+            if row_height <= 0.0 {
+                0
+            } else {
+                (height / row_height).floor().max(0.0) as usize
+            }
+        };
+        let (mut row, mut top) = (0, 0.0);
+        for (rows, extra) in self.scaled_display_rows() {
+            let start = top + line_height * (rows.start - row) as f64;
+            if y < start {
+                break;
+            }
+            let row_height = line_height + f64::from(f32::from(extra));
+            let end = start + row_height * rows.len() as f64;
+            if y < end {
+                return rows.start + rows_in(y - start, row_height);
+            }
+            (row, top) = (rows.end, end);
+        }
+        row + rows_in(y - top, line_height)
+    }
+
+    /// The first display row whose top is at or below `y`: `ceil(y / line_height)` when every
+    /// row is `line_height` tall.
+    pub fn display_row_at_or_below(&self, y: f64, line_height: f64) -> usize {
+        let row = self.display_row_at(y, line_height);
+        if self.display_row_top(row, line_height) < y {
+            row + 1
+        } else {
+            row
+        }
+    }
+}
+
+/// How much taller than `line_height` the display rows in `from..to` are together, given each
+/// scaled line's rows and their extra height ([`DisplayMap::scaled_display_rows`]); negative
+/// when `to` is above `from`.
+pub(crate) fn rows_extra_between(scaled: &[(Range<usize>, Pixels)], from: usize, to: usize) -> f64 {
+    let (low, high, sign) = if from <= to {
+        (from, to, 1.0)
+    } else {
+        (to, from, -1.0)
+    };
+    let extra: f64 = scaled
+        .iter()
+        .take_while(|(rows, _)| rows.start < high)
+        .map(|(rows, extra)| {
+            let overlap = rows.end.min(high).saturating_sub(rows.start.max(low));
+            f64::from(f32::from(*extra)) * overlap as f64
+        })
+        .sum();
+    sign * extra
 }
