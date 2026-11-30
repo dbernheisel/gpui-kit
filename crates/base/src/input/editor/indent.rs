@@ -121,7 +121,6 @@ impl<M: InputModeKind, R: EditorLineNumberRenderer> TextElement<M, R> {
             self.measure_indent_width(text_style, state.mode.tab_size().tab_size, window);
 
         let tab_size = state.mode.tab_size();
-        let line_height = last_layout.line_height;
         let mut builder = PathBuilder::stroke(px(1.));
         let mut offset_y = last_layout.visible_top;
         let mut last_indents = vec![];
@@ -135,6 +134,7 @@ impl<M: InputModeKind, R: EditorLineNumberRenderer> TextElement<M, R> {
             let (spacer_above, spacer_below) = last_layout.spacers(ix);
             offset_y += spacer_above;
             let line = state.text.slice_line(buffer_line);
+            let line_height = line_layout.row_height(last_layout.line_height);
             let mut current_indents = vec![];
             if line.len() > 0 {
                 let indent_count = tab_size.indent_count(&line);

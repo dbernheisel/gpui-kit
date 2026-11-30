@@ -13,8 +13,8 @@ use std::rc::Rc;
 use wrap_width::{MeasuredWrap, WidthRange};
 
 use gpui::{
-    App, Bounds, ContentMask, Font, FontStyle, FontWeight, LineFragment, Pixels, Point, ShapedLine,
-    Size, TextAlign, Window, point, px, size,
+    App, Bounds, ContentMask, Font, FontStyle, FontWeight, Hsla, LineFragment, Pixels, Point,
+    ShapedLine, Size, TextAlign, Window, point, px, size,
 };
 use ropey::Rope;
 use smallvec::SmallVec;
@@ -22,7 +22,7 @@ use sum_tree::{Bias, Dimensions, SumTree};
 use unicode_segmentation::UnicodeSegmentation as _;
 
 use crate::input::{
-    Point as TreeSitterPoint, RopeExt, TabSize,
+    HighlightBackground, Point as TreeSitterPoint, RopeExt, TabSize,
     layout::{LastLayout, WhitespaceIndicators},
     tab_stops::{expanded_width, tab_stop_width},
 };
@@ -549,6 +549,8 @@ pub(crate) struct TextWrapper {
     /// Lets tests compare the summed-width path with the shaped one.
     #[cfg(test)]
     fast_non_ascii: bool,
+    /// Buffer rows laid out at a multiple of the font size, which wrap at the width divided by it.
+    scales: std::collections::BTreeMap<usize, f32>,
     _initialized: bool,
 }
 
@@ -572,8 +574,56 @@ impl TextWrapper {
             char_widths: CharWidths::default(),
             #[cfg(test)]
             fast_non_ascii: true,
+            scales: std::collections::BTreeMap::new(),
             _initialized: false,
         }
+    }
+
+    /// The font size rows are laid out at, before a line's scale.
+    pub(crate) fn font_size(&self) -> Pixels {
+        self.font_size
+    }
+
+    /// Buffer rows laid out at a scale other than 1, in order.
+    pub(crate) fn scales(&self) -> &std::collections::BTreeMap<usize, f32> {
+        &self.scales
+    }
+
+    /// The scale buffer `row` is laid out at.
+    pub(crate) fn line_scale(&self, row: usize) -> f32 {
+        self.scales.get(&row).copied().unwrap_or(1.)
+    }
+
+    /// Lays out the given buffer rows at their scales from now on, wrapping again each row whose
+    /// scale changed. Returns whether any did.
+    pub(crate) fn set_line_scales(
+        &mut self,
+        scales: std::collections::BTreeMap<usize, f32>,
+        cx: &mut App,
+    ) -> bool {
+        if scales == self.scales {
+            return false;
+        }
+        let changed: Vec<usize> = self
+            .scales
+            .keys()
+            .chain(scales.keys())
+            .copied()
+            .filter(|row| self.scales.get(row) != scales.get(row))
+            .collect::<std::collections::BTreeSet<_>>()
+            .into_iter()
+            .collect();
+        self.scales = scales;
+        let text = self.text.clone();
+        for row in changed {
+            if row >= self.lines_count() {
+                continue;
+            }
+            let range = text.line_start_offset(row)..text.line_end_offset(row);
+            let line = Rope::from(text.slice(range.clone()).to_string().as_str());
+            self.update_wrapped(&text, &range, &line, Reuse::Measurements, cx);
+        }
+        true
     }
 
     /// Whether the text has been shaped once, which happens at the first layout.
@@ -1256,7 +1306,7 @@ impl TextWrapper {
 
         let mut lines = LinesFrom::new(changed_text, new_start_row);
         // line not contains `\n`.
-        for _ in new_start_row..=new_end_row {
+        for row in new_start_row..=new_end_row {
             let (line_start, line_str) = lines
                 .next()
                 .unwrap_or((changed_text.len(), Cow::Borrowed("")));
@@ -1272,9 +1322,12 @@ impl TextWrapper {
             let mut prev_boundary_ix = 0;
             let mut indent_chars = 0;
             let mut valid_widths = WidthRange::all();
+            // A scaled row's glyphs are that much wider: it wraps as the font size would at the
+            // width divided by the scale.
+            let scale = self.scales.get(&row).copied().unwrap_or(1.);
 
             // If wrap_width is Pixels::MAX, skip wrapping to disable word wrap
-            if let Some(wrap_width) = wrap_width {
+            if let Some(wrap_width) = wrap_width.map(|width| width / scale) {
                 match self.wrapping_indent {
                     WrappingIndent::Same => {
                         // Here only have wrapped line, if there is no wrap meet, the `line_wraps`
@@ -1318,7 +1371,7 @@ impl TextWrapper {
                 len: line_str.len(),
                 indent: indent_chars,
                 wrapped_lines,
-                valid_widths,
+                valid_widths: valid_widths.scaled(scale),
             });
         }
 
@@ -1554,6 +1607,13 @@ pub(crate) struct LineLayout {
     /// Whether any run of this line carries a background color, so [`Self::paint_background`]
     /// can skip the glyph walk for the common case of a line without highlights.
     has_background: bool,
+    /// Highlight backgrounds drawn as boxes around their text
+    /// ([`crate::input::HighlightBackground`]): each one's wrapped line, x span and color.
+    pills: SmallVec<[(usize, Range<Pixels>, Hsla); 0]>,
+    pill_shape: HighlightBackground,
+    /// How much taller than the editor's line height each of this line's rows is: a line laid
+    /// out at a larger scale ([`crate::input::InputHighlighter::line_scales`]).
+    row_extra: Pixels,
 }
 
 impl LineLayout {
@@ -1567,6 +1627,9 @@ impl LineLayout {
             whitespace_chars: Vec::new(),
             whitespace_indicators: None,
             has_background: false,
+            pills: SmallVec::new(),
+            pill_shape: HighlightBackground::default(),
+            row_extra: px(0.),
         }
     }
 
@@ -1574,6 +1637,36 @@ impl LineLayout {
     pub(crate) fn with_background(mut self, has_background: bool) -> Self {
         self.has_background = has_background;
         self
+    }
+
+    /// Highlight backgrounds to draw in `shape` instead of across their rows.
+    pub(crate) fn with_pills(
+        mut self,
+        pills: SmallVec<[(usize, Range<Pixels>, Hsla); 0]>,
+        shape: HighlightBackground,
+    ) -> Self {
+        self.has_background |= !pills.is_empty();
+        self.pills = pills;
+        self.pill_shape = shape;
+        self
+    }
+
+    /// Each row is `row_extra` taller than the editor's line height.
+    pub(crate) fn with_row_extra(mut self, row_extra: Pixels) -> Self {
+        self.row_extra = row_extra;
+        self
+    }
+
+    /// The highlight backgrounds drawn as boxes: each one's wrapped line, x span and color.
+    #[cfg(test)]
+    pub(crate) fn pills(&self) -> &[(usize, Range<Pixels>, Hsla)] {
+        &self.pills
+    }
+
+    /// The height of each of this line's rows, given the editor's line height.
+    #[inline]
+    pub(crate) fn row_height(&self, line_height: Pixels) -> Pixels {
+        line_height + self.row_extra
     }
 
     /// Set the left offset reserved for continuation wrapped lines.
@@ -1729,7 +1822,7 @@ impl LineLayout {
             // Always advance by actual line length. The last line gets +1 so the
             // cursor can be placed after the final character.
             acc_len += if is_last { line.len + 1 } else { line.len };
-            offset_y += last_layout.line_height;
+            offset_y += self.row_height(last_layout.line_height);
         }
 
         None
@@ -1767,7 +1860,7 @@ impl LineLayout {
         let mut line_top = px(0.);
 
         for (i, line) in self.wrapped_lines.iter().enumerate() {
-            let line_bottom = line_top + last_layout.line_height;
+            let line_bottom = line_top + self.row_height(last_layout.line_height);
             if pos.y >= line_top && pos.y < line_bottom {
                 return Some((i, offset, pos.x - self.row_x(i, last_layout.content_width)));
             }
@@ -1851,7 +1944,10 @@ impl LineLayout {
             .map(|(ix, line)| line.width + self.line_indent(ix))
             .max()
             .unwrap_or(self.longest_width);
-        size(width, self.wrapped_lines.len() * line_height)
+        size(
+            width,
+            self.wrapped_lines.len() * self.row_height(line_height),
+        )
     }
 
     /// Paint only the glyph background quads of this line.
@@ -1872,6 +1968,7 @@ impl LineLayout {
             return;
         }
 
+        let line_height = self.row_height(line_height);
         for (ix, line) in self.wrapped_lines.iter().enumerate() {
             _ = line.paint_background(
                 pos + point(self.row_x(ix, content_width), ix * line_height),
@@ -1881,6 +1978,27 @@ impl LineLayout {
                 window,
                 cx,
             );
+        }
+        let shape = self.pill_shape;
+        for (ix, x, color) in &self.pills {
+            let Some(line) = self.wrapped_lines.get(*ix) else {
+                continue;
+            };
+            let Some((ascent, descent)) = line.text_extent() else {
+                continue;
+            };
+            // The text's own box, as GPUI centers glyphs in the row, and the inset around it.
+            let top = pos.y + *ix * line_height + (line_height - ascent - descent).half()
+                - shape.vertical_inset;
+            let left = pos.x + self.row_x(*ix, content_width) + x.start;
+            let bounds = Bounds::new(
+                point(left, top),
+                size(
+                    x.end - x.start,
+                    ascent + descent + shape.vertical_inset * 2.,
+                ),
+            );
+            window.paint_quad(gpui::fill(bounds, *color).corner_radii(shape.corner_radius));
         }
     }
 
@@ -1892,6 +2010,7 @@ impl LineLayout {
         window: &mut Window,
         cx: &mut App,
     ) {
+        let line_height = self.row_height(line_height);
         for (ix, line) in self.wrapped_lines.iter().enumerate() {
             _ = line.paint(
                 pos + point(self.row_x(ix, content_width), ix * line_height),
@@ -2523,6 +2642,7 @@ mod tests {
             gutter_decorations_width: px(0.),
             ghost_lines: None,
             spacer_rows: Vec::new(),
+            scaled_rows: Rc::from([]),
             gutter_side: crate::Side::Left,
             gutter_order: crate::input::GutterColumn::DEFAULT_ORDER,
             text_origin_x: px(0.),
@@ -2867,6 +2987,7 @@ mod tests {
             gutter_decorations_width: px(0.),
             ghost_lines: None,
             spacer_rows: Vec::new(),
+            scaled_rows: Rc::from([]),
             gutter_side: crate::Side::Left,
             gutter_order: crate::input::GutterColumn::DEFAULT_ORDER,
             text_origin_x: px(0.),

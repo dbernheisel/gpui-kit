@@ -118,6 +118,13 @@ impl InputLine {
                 }),
         }
     }
+    /// The shaped text's ascent and descent; `None` for a row of inline elements.
+    pub(crate) fn text_extent(&self) -> Option<(Pixels, Pixels)> {
+        match &self.content {
+            Content::Text(line) => Some((line.ascent, line.descent)),
+            Content::Inline(_) => None,
+        }
+    }
     pub(crate) fn index_for_x(&self, x: Pixels) -> Option<usize> {
         match &self.content {
             Content::Text(line) => line.index_for_x(x),
