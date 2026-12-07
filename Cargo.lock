@@ -2253,7 +2253,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d045de693cb712d0b22c6a64be5b953f67b3ce00ab5ad3dd5d8b441886ab8e1a"
 dependencies = [
  "quote",
- "syn 2.0.119",
+ "syn 3.0.4",
 ]
 
 [[package]]
@@ -5054,6 +5054,7 @@ dependencies = [
  "objc2 0.6.4",
  "objc2-app-kit 0.3.2",
  "objc2-foundation 0.3.2",
+ "webview2-com",
  "windows 0.62.2",
  "wry",
  "x11",
@@ -12857,8 +12858,7 @@ checksum = "3ad82d2a33cdc9674dc7465672f271e096168fcdbe0f799d9e6db8c5892679dc"
 [[package]]
 name = "wry"
 version = "0.57.3"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ceb43f824178e8110e3181bfd478359c43b041452a9560d321bd8d121e468f86"
+source = "git+https://github.com/dbernheisel/wry?rev=81e7fc80d675a3ce570b07772f83d2e5eb962859#81e7fc80d675a3ce570b07772f83d2e5eb962859"
 dependencies = [
  "base64 0.23.1",
  "block2 0.6.2",

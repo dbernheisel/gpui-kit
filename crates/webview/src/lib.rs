@@ -8,6 +8,8 @@ mod linux;
 mod macos;
 #[cfg(target_os = "windows")]
 mod windows;
+#[cfg(all(feature = "gpui-fast", target_os = "windows"))]
+mod windows_composition;
 
 #[cfg(all(feature = "gpui-fast", target_os = "macos"))]
 use composition::NativeWebViewSurface;
@@ -16,6 +18,8 @@ use linux::NativeWebViewSurface;
 #[cfg(target_os = "linux")]
 #[doc(hidden)]
 pub use linux::gtk_pump_rounds;
+#[cfg(all(feature = "gpui-fast", target_os = "windows"))]
+use windows_composition::NativeWebViewSurface;
 
 use std::{cell::Cell, ops::Deref, rc::Rc};
 
@@ -87,7 +91,7 @@ pub struct WebView {
     geometry_failed: Cell<bool>,
     #[cfg(target_os = "windows")]
     clip: windows::NativeClip,
-    #[cfg(all(feature = "gpui-fast", any(target_os = "macos", target_os = "linux")))]
+    #[cfg(feature = "gpui-fast")]
     composition: Option<NativeWebViewSurface>,
     /// The GPUI scale factor the page zoom was last matched to.
     #[cfg(target_os = "linux")]
@@ -111,7 +115,7 @@ pub struct WebView {
 impl Drop for WebView {
     fn drop(&mut self) {
         self.hide();
-        #[cfg(all(feature = "gpui-fast", any(target_os = "macos", target_os = "linux")))]
+        #[cfg(feature = "gpui-fast")]
         if let Some(surface) = self.composition.take() {
             surface.release(self.webview.clone());
         }
@@ -181,7 +185,7 @@ impl WebView {
             webview: Rc::new(webview),
             #[cfg(all(feature = "gpui-fast", target_os = "macos"))]
             composition,
-            #[cfg(all(feature = "gpui-fast", target_os = "linux"))]
+            #[cfg(all(feature = "gpui-fast", any(target_os = "linux", target_os = "windows")))]
             composition: None,
             #[cfg(target_os = "linux")]
             scale_factor: Cell::new(window.scale_factor()),
@@ -237,6 +241,23 @@ impl WebView {
 
             builder.build_as_child(&parent)?
         };
+        #[cfg(all(feature = "gpui-fast", target_os = "windows"))]
+        let builder = match NativeWebViewSurface::create(window) {
+            Ok((surface, visual)) => {
+                let webview =
+                    wry::WebViewBuilderExtWindows::with_composition_root_visual(builder, visual)
+                        .build_as_child(&*window)?;
+                let attached = NativeWebViewSurface::attach(surface, &webview, window, cx)
+                    .map_err(|error| wry::Error::Io(std::io::Error::other(error)))?;
+                let mut this = Self::new(webview, window, cx);
+                this.composition = Some(attached);
+                return Ok(this);
+            }
+            Err(error) => {
+                log::warn!("WebView composition unavailable: {error:#}");
+                builder
+            }
+        };
         #[cfg(not(target_os = "linux"))]
         let webview = builder.build_as_child(&*window)?;
 
@@ -247,7 +268,7 @@ impl WebView {
     /// With window composition, position the managed container and its child together.
     pub fn set_bounds(&self, bounds: Rect) -> wry::Result<()> {
         self.nudge_gtk();
-        #[cfg(all(feature = "gpui-fast", any(target_os = "macos", target_os = "linux")))]
+        #[cfg(feature = "gpui-fast")]
         if let Some(surface) = &self.composition {
             return surface
                 .set_bounds(&self.webview, bounds)
@@ -272,7 +293,7 @@ impl WebView {
         let visible = document.intersect(&clip);
         if visible.is_empty() || !self.visible.get() {
             self.set_native_visible(false)?;
-            #[cfg(all(feature = "gpui-fast", any(target_os = "macos", target_os = "linux")))]
+            #[cfg(feature = "gpui-fast")]
             if let Some(surface) = &self.composition {
                 // Hidden preparation still gives WebKit its real layout width.
                 if self.visible.get() && !document.is_empty() {
@@ -281,7 +302,7 @@ impl WebView {
             }
             return Ok(());
         }
-        #[cfg(all(feature = "gpui-fast", any(target_os = "macos", target_os = "linux")))]
+        #[cfg(feature = "gpui-fast")]
         if let Some(surface) = &self.composition {
             surface.set_geometry(&self.webview, document, visible)?;
             surface.set_visible(true)?;
@@ -323,7 +344,7 @@ impl WebView {
             pump.set_view_visible(visible);
         }
         self.webview.set_visible(visible)?;
-        #[cfg(all(feature = "gpui-fast", any(target_os = "macos", target_os = "linux")))]
+        #[cfg(feature = "gpui-fast")]
         if let Some(surface) = &self.composition {
             surface
                 .set_visible(visible)
@@ -449,6 +470,18 @@ impl WebView {
         self.zoom.get()
     }
 
+    /// The page's cursor while the pointer is over it, for the element hosting the page to set
+    /// as the window's while it paints. Only a page GPUI forwards the pointer to has one: on
+    /// Windows with the `gpui-fast` feature, where WebView2 draws into the window's composition
+    /// and has no window of its own to set the cursor.
+    pub fn cursor_style(&self) -> Option<gpui::CursorStyle> {
+        #[cfg(all(feature = "gpui-fast", target_os = "windows"))]
+        if let Some(surface) = &self.composition {
+            return surface.cursor_style();
+        }
+        None
+    }
+
     /// Get the raw wry webview.
     pub fn raw(&self) -> &wry::WebView {
         self.nudge_gtk();
@@ -568,7 +601,7 @@ impl Element for WebViewElement {
         }
 
         let parent = self.parent.read(cx);
-        #[cfg(all(feature = "gpui-fast", any(target_os = "macos", target_os = "linux")))]
+        #[cfg(feature = "gpui-fast")]
         if let Some(surface) = &parent.composition {
             surface.set_scale_factor(window.scale_factor());
         }
@@ -616,6 +649,9 @@ impl Element for WebViewElement {
         let host = self.parent.read(cx).host;
         #[cfg(not(target_os = "linux"))]
         let _ = cx;
+        if let Some(cursor) = self.parent.read(cx).cursor_style() {
+            window.set_window_cursor_style(cursor);
+        }
         window.with_content_mask(Some(ContentMask { bounds }), |window| {
             let webview = self.view.clone();
             let parent = self.parent.clone();
