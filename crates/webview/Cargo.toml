@@ -19,7 +19,8 @@ default = ["gpui-pre"]
 # Builds on upstream GPUI through the Kit. Without it, enable `gpui-fast`.
 gpui-pre = ["gpui-kit/gpui-pre"]
 # Hosts the native view in GPUI Fast's window composition, so GPUI overlays render above the
-# page on macOS and Linux. `gpui-kit/gpui-fast` selects the backend; enable both together, a
+# page on macOS, Linux and Windows (WebView2's composition controller, through Wry's
+# `with_composition_root_visual`). `gpui-kit/gpui-fast` selects the backend; enable both together, a
 # mismatch fails to compile. Without either, the native view covers GPUI content in its bounds.
 gpui-fast = []
 inspector = ["wry/devtools"]
@@ -46,4 +47,7 @@ gtk = "0.18"
 x11 = { version = "2.21", features = ["xlib"] }
 
 [target.'cfg(target_os = "windows")'.dependencies]
-windows = { version = "0.62", features = ["Win32_Foundation", "Win32_Graphics_Gdi", "Win32_UI_HiDpi"] }
+async-channel = "2"
+# WebView2's composition controller, at the version Wry uses.
+webview2-com = "0.39"
+windows = { version = "0.62", features = ["Win32_Foundation", "Win32_Graphics_DirectComposition", "Win32_Graphics_Gdi", "Win32_UI_HiDpi", "Win32_UI_WindowsAndMessaging"] }

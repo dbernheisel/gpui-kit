@@ -196,3 +196,8 @@ consts = "consts"
 
 [workspace.metadata.cargo-machete]
 ignored = ["log", "anyhow", "serde"]
+
+# Wry 0.57.3 with WebView2 in a DirectComposition visual on Windows (`with_composition_root_visual`),
+# which gpui-webview's `gpui-fast` composition needs there.
+[patch.crates-io]
+wry = { git = "https://github.com/dbernheisel/wry", rev = "81e7fc80d675a3ce570b07772f83d2e5eb962859" }
