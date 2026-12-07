@@ -16,12 +16,18 @@ edition.workspace = true
 workspace = true
 
 [features]
-default = ["gpui-pre", "component", "assets", "x11", "web-threads"]
+default = ["gpui-pre", "component", "assets", "x11", "wayland", "runtime-shaders", "web-threads"]
 # The default engine, Zed's GPUI through the `gpui-pre` crates. Turn default
 # features off and enable `gpui-fast` instead to build without it.
 gpui-pre = ["dep:gpui", "dep:gpui_platform", "dep:gpui_web", "gpui-base/gpui-pre", "gpui-component?/gpui-pre", "gpui-kit-assets?/gpui-pre"]
 # Linux and FreeBSD keep Wayland enabled when X11 is omitted.
 x11 = ["gpui_platform?/x11", "gpui-fast-platform?/x11"]
+# Wayland on Linux and FreeBSD.
+wayland = ["gpui_platform?/wayland", "gpui-fast-platform?/wayland"]
+# Compile the Metal shaders from source at run time, so a build needs no Metal
+# toolchain. Without it, they're compiled into the binary when it builds. A
+# default feature: an app that turns the defaults off chooses for itself.
+runtime-shaders = ["gpui_platform?/runtime_shaders", "gpui-fast-platform?/runtime_shaders"]
 # Run the browser platform on Web Workers. It needs a nightly toolchain with
 # `build-std` and atomics; leave it out to build for wasm32 on stable Rust.
 web-threads = ["gpui_platform?/multithreaded", "gpui_web?/multithreaded", "gpui-fast-platform?/multithreaded", "gpui-fast-web?/multithreaded"]
@@ -91,9 +97,11 @@ gpui-base.workspace = true
 gpui-component = { workspace = true, optional = true }
 gpui-kit-assets = { workspace = true, optional = true }
 
+# Not the workspace's dependencies, whose features this crate couldn't turn off:
+# `wayland` and `runtime-shaders` above decide them for an app.
 [target.'cfg(not(any(target_os = "ios", target_os = "android")))'.dependencies]
-gpui_platform = { workspace = true, optional = true }
-gpui-fast-platform = { workspace = true, optional = true }
+gpui_platform = { package = "gpui-pre-platform", version = "=0.3.15", default-features = false, features = ["font-kit"], optional = true }
+gpui-fast-platform = { package = "gpui-fast-platform", version = "0.1.20", default-features = false, features = ["font-kit"], optional = true }
 
 [target.'cfg(target_family = "wasm")'.dependencies]
 gpui_web = { workspace = true, optional = true }
