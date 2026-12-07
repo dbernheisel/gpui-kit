@@ -41,6 +41,8 @@ struct Shared {
     document: Cell<(Bounds<Pixels>, f32)>,
     /// The page's cursor while the pointer is over it.
     cursor: Cell<Option<CursorStyle>>,
+    /// Asks for the window to be drawn again, so the hosting element applies a changed cursor.
+    cursor_changed: async_channel::Sender<()>,
     hovered: Cell<bool>,
     /// Whether the element shows the page, and whether its window can be seen: WebView2 in a
     /// visual can't see the window minimized, so the page is visible to it only while both hold.
@@ -126,10 +128,15 @@ impl NativeWebViewSurface {
         let controller = webview
             .composition_controller()
             .context("WebView2 was not built in the composition surface")?;
+        // WebView2 reports a new cursor from its own callback, and GPUI's input a page left
+        // outside any GPUI update; a task draws the window again for the hosting element to
+        // apply the cursor, or stop applying it.
+        let (cursor_changed, changes) = async_channel::unbounded::<()>();
         let shared = Rc::new(Shared {
             controller: controller.clone(),
             document: Cell::new((Bounds::default(), window.scale_factor())),
             cursor: Cell::new(None),
+            cursor_changed,
             hovered: Cell::new(false),
             shown: Cell::new(true),
             window_visible: Cell::new(window.is_visible()),
@@ -164,9 +171,6 @@ impl NativeWebViewSurface {
                 Ok(())
             }))?;
 
-        // WebView2 reports a new cursor from its own callback, outside any GPUI update; a task
-        // draws the window again for the hosting element to apply it.
-        let (changed, changes) = async_channel::unbounded::<()>();
         let weak = Rc::downgrade(&shared);
         let mut token = 0i64;
         // SAFETY: the handler runs on this UI thread and holds the shared state weakly.
@@ -187,7 +191,7 @@ impl NativeWebViewSurface {
                             let mut handle = HCURSOR::default();
                             sender.Cursor(&mut handle)?;
                             SetCursor(Some(handle));
-                            let _ = changed.try_send(());
+                            let _ = shared.cursor_changed.try_send(());
                         }
                     }
                     Ok(())
@@ -391,7 +395,10 @@ fn receive(shared: &Weak<Shared>, input: &PlatformInput) -> DispatchEventResult 
         }
         PlatformInput::MouseExited(_) => {
             shared.hovered.set(false);
-            shared.cursor.set(None);
+            // The last frame set the page's cursor for the whole window: draw it again without.
+            if shared.cursor.take().is_some() {
+                let _ = shared.cursor_changed.try_send(());
+            }
             // WebView2 takes a leave only with no keys, data or point, as WM_MOUSELEAVE has.
             // SAFETY: the page's controller, on the UI thread that dispatches GPUI's input.
             if let Err(error) = unsafe {
