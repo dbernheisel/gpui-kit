@@ -3171,7 +3171,10 @@ impl<M: InputModeKind> InputBaseState<M> {
             .as_ref()
             .map(|layout| layout.line_height)
             .unwrap_or(window.line_height());
-        let delta = event.delta.pixel_delta(line_height);
+        // A page step moves the height the text shows in.
+        let delta = event
+            .delta
+            .pixel_delta_for_viewport(line_height, self.input_bounds.size);
 
         let old_offset = self.scroll_handle.offset();
         let old_y_f64 = self.effective_scroll_y_f64();
