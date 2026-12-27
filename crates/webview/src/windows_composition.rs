@@ -522,6 +522,8 @@ fn wheel_notches(
             });
             lines.map(|lines| lines / per_notch)
         }
+        // GPUI Fast's page steps, for a wheel set to "One screen at a time", are whole notches.
+        ScrollDelta::Pages(notches) => notches,
         ScrollDelta::Pixels(pixels) => pixels.map(|pixels| f32::from(pixels) / 100.),
     };
     // WebView2's horizontal wheel turns right for a positive amount, GPUI's delta left.
@@ -597,6 +599,12 @@ mod tests {
                 (COREWEBVIEW2_MOUSE_EVENT_KIND_HORIZONTAL_WHEEL, 0.5),
             ]
         );
+    }
+
+    #[test]
+    fn a_page_step_is_one_notch() {
+        let notches: Vec<_> = wheel_notches(ScrollDelta::Pages(point(0., -1.)), false).collect();
+        assert_eq!(notches, [(COREWEBVIEW2_MOUSE_EVENT_KIND_WHEEL, -1.)]);
     }
 
     #[test]
