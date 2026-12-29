@@ -318,6 +318,10 @@ impl WebView {
         document: Bounds<Pixels>,
         clip: Bounds<Pixels>,
     ) -> anyhow::Result<()> {
+        // Here, not only in this crate's element, so a host that places the page itself has its
+        // clicks forwarded from the right place too.
+        #[cfg(target_os = "linux")]
+        self.origin.set(document.origin);
         let visible = document.intersect(&clip);
         if visible.is_empty() || !self.visible.get() {
             self.set_native_visible(false)?;
@@ -658,8 +662,6 @@ impl Element for WebViewElement {
         if parent.scale_factor.replace(window.scale_factor()) != window.scale_factor() {
             linux::match_scale_factor(&parent.webview, window.scale_factor(), parent.zoom.get());
         }
-        #[cfg(target_os = "linux")]
-        parent.origin.set(bounds.origin);
         // While a GPUI Fast scroll layer paints, the content mask also covers the overscan
         // painted around its viewport; the native view must stay inside the viewport.
         #[cfg(feature = "gpui-fast")]
